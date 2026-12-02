@@ -5,7 +5,7 @@ description: Use when the user wants to research a stock/ticker/company for inve
 
 # Stock Research — Independent Web Discovery
 
-This skill performs **independent, web-sourced investment research** on a single company. It does its **own discovery** from public/free sources. It must **not** treat this repo's stored Alpha Vantage cache or screener metrics as the basis of the analysis — those are the app's own numbers, not research. Two narrow exceptions are allowed: the app's **13F Funds data** (SEC-sourced positioning context, see `decision/4_sentiment_positioning.md`), and the user's **own holdings/lots**, with permission. The app touchpoints at the end are the Research Notes and the structured verdict — see the `research-notes-writer` skill.
+This skill performs **independent, web-sourced investment research** on a single company. It does its **own discovery** from public/free sources. It must **not** treat this repo's stored Alpha Vantage cache or screener metrics as the basis of the analysis — those are the app's own numbers, not research. Two narrow exceptions are allowed: the app's **13F Funds data** (SEC-sourced positioning context, see `decision/4_sentiment_positioning.md`), and the user's **own holdings/lots**, read automatically for position context unless the user opts out. The app writes at the end are the Research Notes and the structured verdict — see the `research-notes-writer` skill.
 
 ## Modes — pick one first
 
@@ -31,7 +31,7 @@ Rules for both layers:
 - **Forecasts are model outputs, not facts.** Label them as such, give the "as of" price/date, and state what would make them wrong.
 - Prefer **primary and free sources**; grade every source (see Citation Quality).
 - Distinguish **fact vs. estimate vs. opinion**. Never fabricate figures. If data can't be verified, say so, and lower confidence.
-- **Separate the verdict from the user's personal situation**, unless the user supplied that situation (holdings, cost basis, portfolio weight, tax status). If they did, the verdict addresses their position directly.
+- **Separate the investment thesis from position context.** When holdings, cost basis or lots are available from the app or the user, the verdict addresses that position directly. Do not infer portfolio weight, account tax status or holdings outside the app from incomplete data.
 - Always end reports and notes with the standard disclaimer (below).
 
 ## Inputs — refine intent first
@@ -41,7 +41,18 @@ Before researching, confirm (ask once, concisely; assume sensible defaults if th
 2. **Holding horizon** — short (<6mo) / medium (6–18mo) / long (1–3yr+) (default: long).
 3. **Focus areas** — pick 2–3: business quality, financial quality, industry, valuation, governance, catalysts, risks.
 4. **Risk tolerance** — conservative / balanced / aggressive (default: balanced).
-5. **Position context (optional)** — do they already hold it? If so: shares, cost basis, portfolio weight, and whether the lots are short- or long-term. This changes the verdict (e.g. *Trim* vs. *Avoid*), so ask, but don't block on it. Use only what the user tells you. You may read the user's own holding/lot data from the app (`GET /api/stocks/:id/lots`) **only with their permission**. App metrics are still not a research source.
+5. **Position context — app-first, automatic**: run the read-only lookup below before asking any holdings questions, in full, refresh, earnings and compare modes. The user's configured preference is to use their saved holdings/lots without a repeated permission prompt. Respect an explicit opt-out, and let current user-provided corrections override stored data. "Just go" uses the normal lookup; it never means "not held". App metrics are still not a research source.
+
+### Position lookup (before research)
+
+1. Resolve each ticker case-insensitively from `GET http://localhost:3001/api/stocks` (`rows[].stock.symbol` and `rows[].stock.id`). This endpoint lists **active** stocks only; no match means "no active tracked record found", not "the user owns no shares". Do not create a stock or trigger a brokerage sync during this lookup.
+2. For a match, read `GET /api/stocks/:id` and `GET /api/stocks/:id/lots`. Extract only personal position fields:
+   - `sharesMilli / 1000` = shares held; `averageCostBasis / 100` = average purchase cost in dollars per share. Preserve `null` as unknown, not zero.
+   - Lots are an array of open lots: `quantity` is already in shares (do **not** divide it by 1000); `priceCents` and `costBasisCents` are cents. Use `id`, `buyDate`, `holdingDays` and `isLongTerm` for lot context.
+   - Record retrieval time, `syncSource`, `lastPlaidSyncAt` and `updatedAt` as freshness/provenance context. Stored data is a recorded position, not a live brokerage confirmation.
+3. Use positive recorded shares as evidence of a holding. A `trackingMode` of `holding`/`both` alone does not establish a share count. Empty lots do not mean zero holdings: manually entered positions can have shares and cost basis but no lots. If shares are missing but open lots exist, report the lot-derived quantity explicitly; if stock totals and lots disagree, disclose the discrepancy and ask only for the needed reconciliation before lot-specific recommendations.
+4. Briefly state the position found and its source; **do not ask the user to re-enter fields already available**. Compute gain/loss using the independently verified research price, not the API's cached `currentValueCents`/`gainLossCents` or `effectiveMetrics`. Leave portfolio weight and tax-account status unknown unless supplied; any weight based only on tracked holdings must be labelled as such, not as total portfolio weight.
+5. If the API is unavailable, a ticker is absent, or essential position fields are missing/conflicting, state the specific limitation and ask a focused optional question only for the missing context that affects the decision. Do not silently assume "not held" on a failed lookup. Continue independent research with position context explicitly unknown if the user skips the question. Do not start the server, change holdings, or sync a brokerage just to obtain context.
 
 Style adaptation:
 - **Value** → balance sheet strength, normalized earnings, margin of safety, FCF yield.
@@ -142,7 +153,7 @@ Before writing the verdict, attack your own model.
 
 ### `decision/6_verdict.md` — the call
 
-- **Action rating** (one of): **Strong Buy · Buy · Accumulate on weakness · Hold · Trim · Sell · Avoid**. It combines the fundamentals (signal rating), price vs. fair value, the shape of the risk/reward, and the user's style, horizon and risk tolerance. If the user gave position context, rate *their position* (e.g. "Hold existing, don't add above $X").
+- **Action rating** (one of): **Strong Buy · Buy · Accumulate on weakness · Hold · Trim · Sell · Avoid**. It combines the fundamentals (signal rating), price vs. fair value, the shape of the risk/reward, and the user's style, horizon and risk tolerance. If position context is available from the app or the user, rate *their position* (e.g. "Hold existing, don't add above $X").
 - **Conviction**: High / Medium / Low, with the 2–3 things that set it (data quality, how wide the scenarios are, how well the method results agree).
 - **Price plan**:
   - **Buy zone** (the full position becomes justified below this price; ≥15–25% margin of safety depending on risk tolerance)

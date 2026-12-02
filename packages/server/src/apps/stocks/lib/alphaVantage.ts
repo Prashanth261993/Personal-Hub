@@ -1,3 +1,14 @@
+import {
+  AlphaVantageAllKeysExhaustedError,
+  AlphaVantageRateLimitError,
+  classifyAlphaVantageLimit,
+  logAlphaVantageActivity,
+  sanitizeAlphaVantageMessage,
+  type AlphaVantageSource,
+} from './alphaVantageDiagnostics.js';
+
+export { AlphaVantageAllKeysExhaustedError } from './alphaVantageDiagnostics.js';
+
 interface AlphaVantageOverviewResponse {
   Symbol?: string;
   Name?: string;
@@ -144,6 +155,7 @@ interface AlphaVantageKeyState {
   key: string;
   /** ET date (YYYY-MM-DD) on which this key hit its daily limit, or null. */
   exhaustedOn: string | null;
+  exhaustionMessage: string | null;
 }
 
 let keyPool: AlphaVantageKeyState[] | null = null;
@@ -161,24 +173,8 @@ function loadKeyPool(): AlphaVantageKeyState[] {
   if (keyPool) return keyPool;
   const raw = process.env.ALPHA_VANTAGE_API_KEYS ?? process.env.ALPHA_VANTAGE_API_KEY ?? '';
   const keys = Array.from(new Set(raw.split(',').map((k) => k.trim()).filter(Boolean)));
-  keyPool = keys.map((key) => ({ key, exhaustedOn: null }));
+  keyPool = keys.map((key) => ({ key, exhaustedOn: null, exhaustionMessage: null }));
   return keyPool;
-}
-
-/** Rate-limit signal that should trigger rotation to another key. */
-class AlphaVantageRateLimitError extends Error {
-  constructor(message: string, readonly daily: boolean) {
-    super(message);
-    this.name = 'AlphaVantageRateLimitError';
-  }
-}
-
-/** Thrown when every configured key has hit its daily limit. */
-export class AlphaVantageAllKeysExhaustedError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'AlphaVantageAllKeysExhaustedError';
-  }
 }
 
 async function rawAlphaVantageCall<T>(symbol: string, fn: string, apiKey: string): Promise<T> {
@@ -186,23 +182,24 @@ async function rawAlphaVantageCall<T>(symbol: string, fn: string, apiKey: string
   const response = await fetch(`https://www.alphavantage.co/query?${params.toString()}`);
 
   if (!response.ok) {
-    throw new Error(`Alpha Vantage request failed with ${response.status}`);
+    const detail = sanitizeAlphaVantageMessage(await response.text(), apiKey).slice(0, 2000);
+    const message = `Alpha Vantage request failed with ${response.status}${detail ? `: ${detail}` : ''}`;
+    if (response.status === 429) {
+      throw new AlphaVantageRateLimitError(message, classifyAlphaVantageLimit(detail) === 'daily');
+    }
+    throw new Error(message);
   }
 
   const payload = await response.json() as Record<string, unknown>;
 
-  // Daily cap (e.g. "...25 requests per day...") → mark this key exhausted.
-  if (typeof payload.Information === 'string') {
-    throw new AlphaVantageRateLimitError(payload.Information, true);
-  }
-
-  // Per-minute throttle → transient; rotate but keep the key usable later.
-  if (typeof payload.Note === 'string') {
-    throw new AlphaVantageRateLimitError(payload.Note, false);
-  }
-
-  if (typeof payload['Error Message'] === 'string') {
-    throw new Error(payload['Error Message']);
+  for (const field of ['Error Message', 'Information', 'Note']) {
+    if (typeof payload[field] !== 'string') continue;
+    const message = sanitizeAlphaVantageMessage(payload[field], apiKey);
+    const limit = field === 'Error Message' ? null : classifyAlphaVantageLimit(message);
+    if (limit) {
+      throw new AlphaVantageRateLimitError(message, limit === 'daily');
+    }
+    throw new Error(message || `Alpha Vantage returned an empty ${field} message`);
   }
 
   const keys = Object.keys(payload);
@@ -215,51 +212,62 @@ async function rawAlphaVantageCall<T>(symbol: string, fn: string, apiKey: string
   return payload as T;
 }
 
-async function fetchAlphaVantageFunction<T>(symbol: string, fn: string): Promise<T> {
+async function fetchAlphaVantageFunction<T>(symbol: string, fn: string, source: AlphaVantageSource): Promise<T> {
   const pool = loadKeyPool();
   if (pool.length === 0) {
     throw new Error('No Alpha Vantage API key configured (set ALPHA_VANTAGE_API_KEYS or ALPHA_VANTAGE_API_KEY)');
   }
 
   const today = etDateString();
-  let lastRateLimit: AlphaVantageRateLimitError | null = null;
+  let lastTransientLimit: AlphaVantageRateLimitError | null = null;
 
   for (const state of pool) {
     // Auto-reset a key that was exhausted on a previous day.
     if (state.exhaustedOn && state.exhaustedOn !== today) {
       state.exhaustedOn = null;
+      state.exhaustionMessage = null;
     }
-    if (state.exhaustedOn === today) continue;
+    const event = { source, operation: fn, symbol, apiKey: state.key };
+    if (state.exhaustedOn === today) {
+      logAlphaVantageActivity({ ...event, outcome: 'blocked', message: state.exhaustionMessage ?? undefined });
+      continue;
+    }
 
     try {
-      return await rawAlphaVantageCall<T>(symbol, fn, state.key);
+      logAlphaVantageActivity({ ...event, outcome: 'request' });
+      const result = await rawAlphaVantageCall<T>(symbol, fn, state.key);
+      logAlphaVantageActivity({ ...event, outcome: 'success' });
+      return result;
     } catch (err) {
+      const message = sanitizeAlphaVantageMessage(err instanceof Error ? err.message : String(err), state.key);
+      logAlphaVantageActivity({ ...event, outcome: 'error', message });
       if (err instanceof AlphaVantageRateLimitError) {
-        lastRateLimit = err;
-        const masked = `...${state.key.slice(-4)}`;
         if (err.daily) {
           state.exhaustedOn = today;
-          console.warn(`Alpha Vantage key ${masked} hit its daily limit; rotating to the next key.`);
+          state.exhaustionMessage = message;
         } else {
-          console.warn(`Alpha Vantage key ${masked} throttled (per-minute); trying the next key.`);
+          lastTransientLimit = err;
         }
         continue;
       }
-      throw err;
+      throw new Error(message);
     }
   }
 
-  throw new AlphaVantageAllKeysExhaustedError(
-    lastRateLimit?.message
-      ?? 'All Alpha Vantage API keys have hit their daily limit. Add more keys or retry after midnight ET.',
-  );
+  if (pool.every((state) => state.exhaustedOn === today)) {
+    const reasons = [...new Set(pool.map((state) => state.exhaustionMessage).filter(Boolean))].join(' | ');
+    throw new AlphaVantageAllKeysExhaustedError(
+      `All configured Alpha Vantage keys reported a daily limit. Local retry after midnight ET. Provider response: ${reasons}`,
+    );
+  }
+  throw lastTransientLimit ?? new AlphaVantageRateLimitError('Alpha Vantage is temporarily rate limited. Please retry later.');
 }
 
-export async function fetchAlphaVantageMetrics(symbol: string): Promise<AlphaVantageMetricsResult> {
+export async function fetchAlphaVantageMetrics(symbol: string, source: 'lookup' | 'refresh' = 'refresh'): Promise<AlphaVantageMetricsResult> {
   const normalizedSymbol = symbol.trim().toUpperCase();
-  const overview = await fetchAlphaVantageFunction<AlphaVantageOverviewResponse>(normalizedSymbol, 'OVERVIEW');
+  const overview = await fetchAlphaVantageFunction<AlphaVantageOverviewResponse>(normalizedSymbol, 'OVERVIEW', source);
   await new Promise((resolve) => setTimeout(resolve, 1500));
-  const quote = await fetchAlphaVantageFunction<AlphaVantageQuoteResponse>(normalizedSymbol, 'GLOBAL_QUOTE');
+  const quote = await fetchAlphaVantageFunction<AlphaVantageQuoteResponse>(normalizedSymbol, 'GLOBAL_QUOTE', source);
 
   const peRatio = parseNumber(overview.PERatio);
 

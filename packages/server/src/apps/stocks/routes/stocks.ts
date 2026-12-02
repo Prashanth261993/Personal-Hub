@@ -21,6 +21,7 @@ import type {
 import { db } from '../../../db/index.js';
 import { stockMetricsCache, stocks, stockVersions, stockLots, stockTransactions } from '../../../db/schema.js';
 import { fetchAlphaVantageMetrics } from '../lib/alphaVantage.js';
+import { alphaVantageErrorStatus } from '../lib/alphaVantageDiagnostics.js';
 import { buildResearchStatus, getDecisionsForStock, getLatestDecisionMap } from '../lib/researchDecisions.js';
 
 const router = Router();
@@ -296,7 +297,7 @@ router.post('/lookup', async (req: Request, res: Response) => {
       return;
     }
 
-    const metrics = await fetchAlphaVantageMetrics(symbol);
+    const metrics = await fetchAlphaVantageMetrics(symbol, 'lookup');
     const response: StockLookupResponse = {
       symbol,
       companyName: metrics.companyName,
@@ -357,7 +358,7 @@ router.post('/lookup', async (req: Request, res: Response) => {
   } catch (err) {
     console.error('Error looking up stock symbol:', err);
     const message = err instanceof Error ? err.message : 'Failed to look up stock symbol';
-    res.status(502).json({ error: message });
+    res.status(alphaVantageErrorStatus(err)).json({ error: message });
   }
 });
 
@@ -725,7 +726,7 @@ router.post('/:id/refresh', async (req: Request, res: Response) => {
         db.insert(stockMetricsCache).values(failedCache).run();
       }
 
-      res.status(502).json({ error: message });
+      res.status(alphaVantageErrorStatus(refreshErr)).json({ error: message });
     }
   } catch (err) {
     console.error('Error refreshing stock:', err);

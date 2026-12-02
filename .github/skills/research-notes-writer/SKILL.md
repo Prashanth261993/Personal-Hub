@@ -9,7 +9,7 @@ Saves research output into the app via the running dev server's Stocks API. It d
 1. writes a **concise HTML summary** into the stock's **Research Notes** (`notesHtml` / the Research Journal field)
 2. posts the **structured verdict** (`research/<TICKER>/decision/decision.json`) so the app can show the action, fair value and price zones against the live price on the Stock Detail page and the dashboard
 
-These are the only steps of stock research that touch app data.
+These are the only steps of stock research that **write** app data. The `stock-research` skill also reads saved holdings/lots before research for personal position context, and may read SEC-sourced Funds data for institutional positioning.
 
 ## Prerequisites
 
